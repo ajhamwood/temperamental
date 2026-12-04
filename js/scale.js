@@ -1,4 +1,4 @@
-import { Common, Iter, MultiSet, Index } from "./common.js";
+import { Common, Iter, MultiSet, Matrix, Index } from "./common.js";
 
 
 
@@ -1027,12 +1027,49 @@ class IntervalStore {
     }
     return result
   }
-  solveForHarmonics (harms) { return this.solve(harms.map(h => Common.mod(Math.log2(h), 1))) }
-  solve (target) {
+
+  // mapping: Map([[ harm -> interval ]])
+  // targets: Matrix() ... strongly relates to harmonics
+  solve ({ mapping, held = [2], targets = Matrix.id(mapping.size), weight = false }) {
+    const cs = [...mapping.get(2).keys()], T = new Matrix(targets);
+    let
+      hs = [...mapping.keys()],
+      j = new Matrix([hs.map(h => Common.mod(Math.log2(h), 1) || 1)]),
+      m = new Matrix([...mapping.values().map(m => cs.map(g => m.repr.get(g) ?? 0))]).tsp(),
+      h = new Matrix(hs.map(h => {
+        const i = held.indexOf(h);
+        return ~i ? Array(held.length).fill(0).with(i, 1) : Array(held.length).fill(0)
+      }));
+    if (weight) {
+      const flags = hs.map(h => held.includes(h));
+      targets = targets.mult(Matrix.diag([...targets.tsp()]
+        .map(hcs => hcs.slice(1).reduce((acc, hc, i) => acc + (flags[i] ? 0 : Math.abs(hc) * Math.log2(hs[i])), 0))))
+    }
+    if (mapping.size - held.length < cs.length) {
+      const mAug = [], m2 = cs.map(g => mapping.get(2).repr.get(g) ?? 0);
+      for (let i = 0; i < cs.length - 1; i++) for (let j = i + 1; j < cs.length; j++) {
+        const mn = m2.slice();
+        mn[i]++;
+        mn[j]--;
+        mAug.push(mn)
+      }
+      j = Matrix.concat([[j, new Matrix([Array(mAug.length).fill(1)])]]);
+      m = Matrix.concat([[m, new Matrix(mAug).tsp()]]);
+      h = Matrix.concat([[h], [Matrix.zero(mAug.length, held.length)]]);
+      targets = Matrix.concat([
+        [targets, Matrix.zero(cs.length, mAug.length)],
+        [Matrix.zero(mAug.length, targets.dims[1]), Matrix.diag(Array(mAug.length).fill(1e-6))]
+      ]);
+    }
     const
-      { variety } = this.#scale,
-      fixed = Iter.genUniqueCombs(Scale.wordChars.slice(0, variety), Math.min(target.length, variety)).toArray();
-    console.log(fixed)
+      mh = m.mult(h),
+      mt = m.mult(targets),
+      B = j.mult(Matrix.concat([[targets.mult(mt.tsp()), h]])),
+      A = Matrix.concat([[mt.mult(mt.tsp()), mh], [mh.tsp(), Matrix.zero(mh.dims[1], mh.dims[1])]]);
+    return {
+      generators: new Map([...A.solve(B.tsp()).tsp()][0].slice(0, cs.length).map((g, i) => [cs[i], g])),
+      targets: [...m.mult(T).tsp()].map(gs => MultiSet.from(new Map(gs.flatMap((n, i) => n ? [[cs[i], n]] : []))))
+    }
   }
 
 }

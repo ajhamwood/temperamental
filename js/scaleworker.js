@@ -180,7 +180,7 @@ if (self instanceof (self.WorkerGlobalScope ?? class {}) ) {
     static available = this.#maxWorkers
 
     workers = []; active = []; id = 0; available; gen; options
-    constructor ({ count, gen, options }) {
+    constructor ({ count, gen, options = {} }) {
       super();
       if (ScaleWorkerManager.available <= 0) return {};
       const available = Math.min(Math.floor(Common.between(0, 1 - Number.EPSILON, count) ?
@@ -227,7 +227,7 @@ if (self instanceof (self.WorkerGlobalScope ?? class {}) ) {
       return this.#results()
     }
     async * getBatch (gen) {
-      for await (const item of Iter.takeAsync(Iter.yieldEach(gen), ScaleWorkerManager.batchSize))
+      for await (const item of Iter.takeAsync(gen, ScaleWorkerManager.batchSize))
         yield Object.entries(item).reduce((o, [p, v]) => (o[p] = ScaleWorkerManager.from(p, v), o), {})
     }
     async run (i) {
@@ -245,7 +245,7 @@ if (self instanceof (self.WorkerGlobalScope ?? class {}) ) {
     resume () {}
     async * #results () {
       if (!this.#started) return;
-      let batch, done;
+      let done;
       do yield * ({ done } = await this.#promise).batch
         .map(item => Object.entries(item).reduce((o, [p, v]) => (o[p] = ScaleWorkerManager.to(p, v), o), {}));
       while (!done);

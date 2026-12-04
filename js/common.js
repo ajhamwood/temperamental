@@ -27,7 +27,7 @@ class Common {
     if (ar0[i] !== ar1[i]) return Math.sign(ar0[i] - ar1[i]); return Math.sign(ar0.length - ar1.length) }
   static pairwiseCmp = (a1, a2, cmp = (a, b) => a === b) => a1.every(i1 => a2.every(i2 => cmp(i1, i2)))
   static zipCmp = (a1, a2, cmp = (a, b) => a === b) => a1.length === a2.length && a1.every((v, i) => cmp(v, a2[i]))
-  static zipWith = (a1, a2, fn = (a, b) => a + b) => a1.slice(Math.min(a1.length, a2.length)).map((x, i) => fn(x, a2[i]))
+  static zipWith = (a1, a2, fn = (a, b) => a + b) => a1.slice(0, Math.min(a1.length, a2.length)).map((x, i) => fn(x, a2[i]))
   static bagEq = (a1, a2, cmp = (a, b) => a === b) => a1.length === a2.length && a1.reduce(([ b, rem ], v) => {
     if (!b) return [ false ];
     const i = rem.findIndex(u => cmp(u, v));
@@ -308,12 +308,6 @@ class Iter {
         batch = []
       } else batch.push(value);
     if (batch.length) yield batch
-  }
-  static async * yieldEach (gen) {
-    for (const value of gen) {
-      yield value;
-      await scheduler.yield()
-    }
   }
 
   // All ways to partition a number into (up to k) smaller numbers
@@ -614,10 +608,119 @@ class MultiSet {
   }
   get gcd () { return this.#keys.size ? this.#keys.values().reduce(Common.gcd) : NaN }
   set gcd (_) {}
+  multMap (mp) { return this.#keys.entries().reduce((acc, [k, v]) => acc + v * (mp.get(k) ?? 0), 0) }
   equal (m) {
     if (!MultiSet.prototype.isPrototypeOf(m) || this.#keys.size !== m.#keys.size) return false;
     for (const [k, v] of this.#keys) if (!m.#keys.has(k) || m.#keys.get(k) !== v) return false;
     return true
+  }
+}
+
+
+
+class Matrix {
+  static #verify (arr) {
+    if (!arr.values().every(ar => Symbol.iterator in ar && ar.every(v => v === Number(v)))) return null;
+    const lens = Map.groupBy(arr, ar => ar.length);
+    if (lens.size !== 1) return null;
+    const { value } = lens.keys().next();
+    if (value === 0) return null;
+    return value
+  }
+
+  static id (n) { return Matrix.diag(Array(n).fill(1)) }
+  static diag (ar) {
+    return new Matrix(Array.from({ length: ar.length },
+      (_, i) => Array.from({ length: ar.length }, (_, j) => i === j ? ar[i] : 0)))
+  }
+  static zero (m, n) { return new Matrix(Array.from({ length: m }, () => Array(n).fill(0))) }
+
+  static concat (marr) {
+    if (!marr.every(mar => Symbol.iterator in mar && mar.every(m => Matrix.prototype.isPrototypeOf(m))) ||
+      !marr.every(mar => Map.groupBy(mar, m => m.dims[0]).size === 1) ||
+      !marr[0].every((_, i) => Map.groupBy(marr.map(mar => mar[i]), m => m.dims[1]).size === 1)) return null;
+    const res = [], addr = [0, 0];
+    for (const mar of marr) {
+      for (const m of mar) {
+        const arr = [...m];
+        for (let i = 0; i < m.dims[0]; i++) {
+          if (addr[1] === 0) res.push([]);
+          for (let j = 0; j < m.dims[1]; j++)
+            res[addr[0] + i][addr[1] + j] = arr[i][j];
+        }
+        addr[1] += m.dims[1]
+      }
+      addr[0] += mar[0].dims[0];
+      addr[1] = 0
+    }
+    return new Matrix(res)
+  }
+
+  dims; #rows
+  constructor (arr) {
+    const cols = Matrix.#verify(arr);
+    if (cols === null) return {};
+    this.#rows = [...arr.values().map(ar => [...ar])];
+    this.dims = [ this.#rows.length, cols ]
+  }
+  *[Symbol.iterator] () { yield * this.#rows.values() }
+  * keys () { for (const i in this.#rows) for (const j in this.#rows[0]) return [i, j] }
+  * values () { yield * this[Symbol.iterator]() }
+
+  mult (m) {
+    if (!Matrix.prototype.isPrototypeOf(m) || this.dims[1] !== m.dims[0]) return null;
+    return new Matrix(this.#rows.reduce((rows, _, i) => rows.concat([ m.#rows[0].reduce((row, _, j) =>
+      row.concat([ m.#rows.reduce((a, r, k) => a + this.#rows[i][k] * r[j], 0) ]), []) ]), []))
+  }
+
+  tsp () {
+    return new Matrix(this.#rows[0].reduce((rows, _, i) => rows.concat([
+      this.#rows.reduce((row, r) => row.concat([r[i]]), [])]), []))
+  }
+
+  #ludecomp () {
+    let A = this.#rows.map(row => row.slice());
+    const
+      U = Matrix.zero(...this.dims),
+      L = Matrix.id(this.dims[0]);
+    for (let i = 0; i < this.dims[0]; i++) {
+      const n = this.dims[0] - i - 1, u00 = U.#rows[i][i] = A[0][0], u1T = [];
+      for (let j = 0; j < n; j++)
+        u1T[j] = U.#rows[i][j + i + 1] = A[0][j + 1];
+      const l1 = [];
+      for (let j = 0; j < n; j++)
+        l1[j] = L.#rows[j + i + 1][i] = A[j + 1][0] / u00;
+      const lu = Array(n).fill(0);
+      for (let j = 0; j < n; j++) {
+        lu[j] = Array(n).fill(0);
+        for (let k = 0; k < n; k++)
+          lu[j][k] = A[j + 1][k + 1] - l1[j] * u1T[k]
+      }
+      A = lu
+    }
+    return { L, U }
+  }
+
+  // Solving for x in this * x = M
+  solve (m) {
+    if (this.dims[0] !== this.dims[1] || this.dims[1] !== m.dims[0]) return null;
+    const { L, U } = this.#ludecomp();
+    if (L == null) return null;
+    const res = Array.from({ length: m.dims[0] }, () => Array(m.dims[1]).fill(0));
+    for (let k = 0; k < m.dims[1]; k++) {
+      let y = Array(this.dims[0]).fill(0);
+      for (let i = 0; i < this.dims[0]; i++) {
+        let sum = 0;
+        for (let j = 0; j < i; j++) sum += L.#rows[i][j] * y[j];
+        y[i] = (m.#rows[i][k] - sum) / L.#rows[i][i]
+      }
+      for (let i = this.dims[0] - 1; i >= 0; i--) {
+        let sum = 0;
+        for (let j = i + 1; j < this.dims[0]; j++) sum += U.#rows[i][j] * res[j][k];
+        res[i][k] = (y[i] - sum) / U.#rows[i][i]
+      }
+    }
+    return new Matrix(res)
   }
 }
 
@@ -844,4 +947,4 @@ class Index {
 
 
 
-export { Common, Iter, MultiSet, Setoid, Index }
+export { Common, Iter, MultiSet, Matrix, Setoid, Index }
