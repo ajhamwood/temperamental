@@ -28,6 +28,11 @@ class Common {
   static pairwiseCmp = (a1, a2, cmp = (a, b) => a === b) => a1.every(i1 => a2.every(i2 => cmp(i1, i2)))
   static zipCmp = (a1, a2, cmp = (a, b) => a === b) => a1.length === a2.length && a1.every((v, i) => cmp(v, a2[i]))
   static zipWith = (a1, a2, fn = (a, b) => a + b) => a1.slice(0, Math.min(a1.length, a2.length)).map((x, i) => fn(x, a2[i]))
+  static zipWithDefault = (a1, a2, v, fn = (a, b) => a + b) => {
+    a1 = a1.concat(Array(Math.max(0, a2.length - a1.length)).fill(v));
+    a2 = a2.concat(Array(Math.max(0, a1.length - a2.length)).fill(v));
+    return a1.map((x, i) => fn(x, a2[i]))
+  }
   static bagEq = (a1, a2, cmp = (a, b) => a === b) => a1.length === a2.length && a1.reduce(([ b, rem ], v) => {
     if (!b) return [ false ];
     const i = rem.findIndex(u => cmp(u, v));
@@ -276,18 +281,20 @@ class Common {
 
 class Iter {
   // Generator convenience methods
-
-  static * take (gen, n) {
-    for (let i = 0; i < n; i++) {
+  
+  static * takeWhile (gen, pred) {
+    let i = 0;
+    while (true) {
       const { value, done } = gen.next();
-      if (done) return;
+      if (done || !pred(value, i++)) return;
       else yield value
     }
   }
-  static async * takeAsync (gen, n) {
-    for (let i = 0; i < n; i++) {
+  static async * takeWhileAsync (gen, pred) {
+    let i = 0;
+    while (true) {
       const { value, done } = await gen.next();
-      if (done) return;
+      if (done || !pred(value, i++)) return;
       else yield value
     }
   }
@@ -658,14 +665,20 @@ class Matrix {
 
   dims; #rows
   constructor (arr) {
+    if (Matrix.prototype.isPrototypeOf(arr)) {
+      this.#rows = arr.#rows;
+      this.dims = arr.dims;
+      return this
+    }
     const cols = Matrix.#verify(arr);
     if (cols === null) return {};
     this.#rows = [...arr.values().map(ar => [...ar])];
     this.dims = [ this.#rows.length, cols ]
   }
-  *[Symbol.iterator] () { yield * this.#rows.values() }
+  *[Symbol.iterator] () { for (const row of this.#rows) yield [ ...row ] }
   * keys () { for (const i in this.#rows) for (const j in this.#rows[0]) return [i, j] }
   * values () { yield * this[Symbol.iterator]() }
+  elem (i, j) { return this.#rows[i][j] }
 
   mult (m) {
     if (!Matrix.prototype.isPrototypeOf(m) || this.dims[1] !== m.dims[0]) return null;
@@ -685,6 +698,7 @@ class Matrix {
       L = Matrix.id(this.dims[0]);
     for (let i = 0; i < this.dims[0]; i++) {
       const n = this.dims[0] - i - 1, u00 = U.#rows[i][i] = A[0][0], u1T = [];
+      if (u00 === 0) return {};
       for (let j = 0; j < n; j++)
         u1T[j] = U.#rows[i][j + i + 1] = A[0][j + 1];
       const l1 = [];
@@ -721,6 +735,35 @@ class Matrix {
       }
     }
     return new Matrix(res)
+  }
+
+  // Row echelon form + independent row set
+  ref () {
+    const M = [ ...this ], X = Array.from({ length: this.dims[0] }, (_, i) => i);
+    let lead = 0;
+    for (let r = 0; r < this.dims[0]; r++) {
+      if (lead >= this.dims[1]) break;
+      let i = r;
+      while (Math.abs[M[i][lead]] < 1e-10) {
+        i++;
+        if (i === this.dims[0]) {
+          i = r;
+          lead++;
+          if (lead === this.dims[1]) return { result: M, inds: X.filter((_, i) => M[i].some(v => v)) }
+        }
+      }
+      if (i !== r) {
+        [M[i], M[r]] = [M[r], M[i]];
+        [X[i], X[r]] = [X[r], X[i]];
+      }
+      if (M[r][lead] !== 0) for (let k = r + 1; k < this.dims[0]; k++) {
+        const x = M[k][lead], y = M[r][lead], g = Common.gcd(x, y);
+        for (let j = 0; j < this.dims[1]; j++)
+          M[k][j] = (y * M[k][j] - x * M[r][j]) / g;
+      }
+      lead++
+    }
+    return { result: M, inds: X.filter((_, i) => M[i].some(v => v)) }
   }
 }
 

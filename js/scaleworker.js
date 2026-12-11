@@ -227,7 +227,7 @@ if (self instanceof (self.WorkerGlobalScope ?? class {}) ) {
       return this.#results()
     }
     async * getBatch (gen) {
-      for await (const item of Iter.takeAsync(gen, ScaleWorkerManager.batchSize))
+      for await (const item of Iter.takeWhileAsync(gen, (_, i) => i < ScaleWorkerManager.batchSize))
         yield Object.entries(item).reduce((o, [p, v]) => (o[p] = ScaleWorkerManager.from(p, v), o), {})
     }
     async run (i) {

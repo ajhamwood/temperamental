@@ -1009,69 +1009,6 @@ class IntervalStore {
   set incomparables (_) {}
   // Only constraints listed in incomparables may be applied?
 
-  // Concrete scales
-
-  #concreteRanges;
-  get concreteRanges () { return new Map(this.#concreteRanges ??= this.#genConcreteRanges()) }
-  set concreteRanges (_) {}
-  #genConcreteRanges () {
-    const [[ { value: oct } ]] = this.max, result = new Map();
-    for (const iv of this.#ivs) {
-      let min = 1, max = 0;
-      for (const c of Scale.wordChars.slice(0, this.#scale.variety)) {
-        const v = (iv.value.repr.get(c) ?? 0) / oct.repr.get(c);
-        if (v < min) min = v;
-        if (v > max) max = v
-      }
-      result.set(iv, [min, max])
-    }
-    return result
-  }
-
-  // mapping: Map([[ harm -> interval ]])
-  // targets: Matrix() ... strongly relates to harmonics
-  solve ({ mapping, held = [2], targets = Matrix.id(mapping.size), weight = false }) {
-    const cs = [...mapping.get(2).keys()], T = new Matrix(targets);
-    let
-      hs = [...mapping.keys()],
-      j = new Matrix([hs.map(h => Common.mod(Math.log2(h), 1) || 1)]),
-      m = new Matrix([...mapping.values().map(m => cs.map(g => m.repr.get(g) ?? 0))]).tsp(),
-      h = new Matrix(hs.map(h => {
-        const i = held.indexOf(h);
-        return ~i ? Array(held.length).fill(0).with(i, 1) : Array(held.length).fill(0)
-      }));
-    if (weight) {
-      const flags = hs.map(h => held.includes(h));
-      targets = targets.mult(Matrix.diag([...targets.tsp()]
-        .map(hcs => hcs.slice(1).reduce((acc, hc, i) => acc + (flags[i] ? 0 : Math.abs(hc) * Math.log2(hs[i])), 0))))
-    }
-    if (mapping.size - held.length < cs.length) {
-      const mAug = [], m2 = cs.map(g => mapping.get(2).repr.get(g) ?? 0);
-      for (let i = 0; i < cs.length - 1; i++) for (let j = i + 1; j < cs.length; j++) {
-        const mn = m2.slice();
-        mn[i]++;
-        mn[j]--;
-        mAug.push(mn)
-      }
-      j = Matrix.concat([[j, new Matrix([Array(mAug.length).fill(1)])]]);
-      m = Matrix.concat([[m, new Matrix(mAug).tsp()]]);
-      h = Matrix.concat([[h], [Matrix.zero(mAug.length, held.length)]]);
-      targets = Matrix.concat([
-        [targets, Matrix.zero(cs.length, mAug.length)],
-        [Matrix.zero(mAug.length, targets.dims[1]), Matrix.diag(Array(mAug.length).fill(1e-6))]
-      ]);
-    }
-    const
-      mh = m.mult(h),
-      mt = m.mult(targets),
-      B = j.mult(Matrix.concat([[targets.mult(mt.tsp()), h]])),
-      A = Matrix.concat([[mt.mult(mt.tsp()), mh], [mh.tsp(), Matrix.zero(mh.dims[1], mh.dims[1])]]);
-    return {
-      generators: new Map([...A.solve(B.tsp()).tsp()][0].slice(0, cs.length).map((g, i) => [cs[i], g])),
-      targets: [...m.mult(T).tsp()].map(gs => MultiSet.from(new Map(gs.flatMap((n, i) => n ? [[cs[i], n]] : []))))
-    }
-  }
-
 }
 
 
@@ -1421,5 +1358,170 @@ class Constraints {
 }
 
 
+const allPrimes = [ 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47 ];
+class Mapping {
+  
+  static matrixToRatio (m) {
+    return [ ...m.tsp() ].map(ps => ps.reduce(([n, d], r, i) =>
+      r > 0 ? [ n * allPrimes[i] ** r, d ] : [ n, d * allPrimes[i] ** -r ], [ 1, 1 ]))
+  }
 
-export { Scale, StepInterval, IntervalStore, ScaleStore, Constraints }
+  #scale; #harms; #basis
+  constructor ({ scale, harms }) {
+    if (!Scale.prototype.isPrototypeOf(scale))
+      throw new Error("Mapping error: scale must be Scale object");
+    this.#scale = scale;
+    if (!HarmonicIntervalSet.prototype.isPrototypeOf(harms))
+      throw new Error("Mapping error: harms must be HarmonicIntervalSet object");
+    this.#harms = harms;
+    const ht = harms.repr.tsp(), { inds } = ht.ref();
+    this.#basis = new HarmonicIntervalSet(new Matrix([ ...ht ].filter((_, i) => inds.includes(i))).tsp())
+  }
+  get scale () { return this.#scale }
+  set scale (_) {}
+  get harms () { return this.#harms }
+  set harms (_) {}
+  get basis () { return this.#basis }
+  set basis (_) {}
+
+  // Interval size ranges
+  #concreteRanges;
+  get concreteRanges () { return new Map(this.#concreteRanges ??= this.#genConcreteRanges()) }
+  set concreteRanges (_) {}
+  #genConcreteRanges () {
+    const [[ { value: oct } ]] = this.#scale.intervals.max, result = new Map();
+    for (const iv of this.#scale.intervals) {
+      let min = 1, max = 0;
+      for (const c of Scale.wordChars.slice(0, this.#scale.variety)) {
+        const v = (iv.value.repr.get(c) ?? 0) / oct.repr.get(c);
+        if (v < min) min = v;
+        if (v > max) max = v
+      }
+      result.set(iv, [min, max])
+    }
+    return result
+  }
+
+  // All unique intervals on the standard octave formed by taking one harmonic up and one down
+  genTargets () {
+    const
+      m = this.#harms.repr, T = [ Array(m.dims[0]).fill(0).with(0, 1) ],
+      [ lps ] = [ ...new Matrix([ allPrimes.slice(0, m.dims[0]).map(p => Math.log2(p)) ]).mult(this.#basis.repr) ];
+    for (let i = 0; i < m.dims[1] - 1; i++)
+      for (let j = i + 1; j < m.dims[1]; j++) {
+        const Tij0 = Array.from({ length: m.dims[0] }, (_, k) => m.elem(k, i) - m.elem(k, j));
+        Tij0[0] -= Math.floor(Tij0.reduce((v, r, i) => v + r * lps[i], 0));
+        if (T.every(ar => Common.arrCmp(ar, Tij0))) T.push(Tij0);
+        const Tij1 = Tij0.map((v, i) => !i - v);
+        if (T.every(ar => Common.arrCmp(ar, Tij1))) T.push(Tij1)
+      }
+    return new Matrix(T).tsp()
+  }
+
+  uniformMapping () {
+    const
+      scale = this.#scale, { genericIvs, arity } = scale,
+      [[ { value: oct } ]] = scale.intervals.max, m = this.#basis.repr,
+      [ lps ] = [ ...new Matrix([ allPrimes.slice(0, m.dims[0]).map(p => Math.log2(p)) ]).mult(m) ];
+    return lps.map(lp => {
+      const [iv] = genericIvs[Math.round(Common.mod(lp, 1) * arity) - 1] ?? []
+      return oct.scalarMultiply(Math.floor(lp)).plus(iv?.value ?? new MultiSet())
+    })
+  }
+
+  // For now, assumes initial basis is always equal to 2
+  // mapping: [MultiSet] (corresponds to bases)
+  solve ({ mapping, held = [0], targets = Matrix.id(mapping.length), weight = false }) {
+    const cs = [...mapping[0].keys()], basis = this.#basis.repr;
+    let
+      T = new Matrix(targets),
+      m = new Matrix(mapping.map(iv => cs.map(g => iv.repr.get(g) ?? 0))).tsp(),
+      j = new Matrix([ allPrimes.slice(0, basis.dims[0]).map(p => Math.log2(p)) ]).mult(basis),
+      h = new Matrix(Array.from({ length: basis.dims[0] }, (_, i) => {
+        const j = held.indexOf(i);
+        return ~j ? Array(held.length).fill(0).with(j, 1) : Array(held.length).fill(0)
+      }));
+    if (weight) {
+      const flags = cs.map((_, i) => held.includes(i));
+      targets = targets.mult(Matrix.diag([...targets.tsp()]
+        .map(hcs => hcs.slice(1).reduce((acc, hc, i) => acc + (flags[i] ? 0 : Math.abs(hc) * j.elem(0, i)), 0))))
+    }
+    if (mapping.length - held.length < cs.length) {
+      const mAug = [], m2 = cs.map(g => mapping[0].repr.get(g) ?? 0);
+      for (let i = 0; i < cs.length - 1; i++) for (let j = i + 1; j < cs.length; j++) {
+        const mn = m2.slice();
+        mn[i]++;
+        mn[j]--;
+        mAug.push(mn)
+      }
+      j = Matrix.concat([[j, new Matrix([Array(mAug.length).fill(1)])]]);
+      m = Matrix.concat([[m, new Matrix(mAug).tsp()]]);
+      h = Matrix.concat([[h], [Matrix.zero(mAug.length, held.length)]]);
+      targets = Matrix.concat([
+        [targets, Matrix.zero(cs.length, mAug.length)],
+        [Matrix.zero(mAug.length, targets.dims[1]), Matrix.diag(Array(mAug.length).fill(1e-6))]
+      ]);
+      T = Matrix.concat([[T], [Matrix.zero(mAug.length, T.dims[1])]])
+    }
+    const
+      mh = m.mult(h),
+      mt = m.mult(targets),
+      B = j.mult(Matrix.concat([[targets.mult(mt.tsp()), h]])),
+      A = Matrix.concat([[mt.mult(mt.tsp()), mh], [mh.tsp(), Matrix.zero(mh.dims[1], mh.dims[1])]]),
+      soln = A.solve(B.tsp());
+    return soln === null ? null : {
+      generators: new Map([...soln.tsp()][0].slice(0, cs.length).map((g, i) => [cs[i], g])),
+      targets: [...m.mult(T).tsp()].map(gs => MultiSet.from(new Map(gs.flatMap((n, i) => n ? [[cs[i], n]] : []))))
+    }
+  }
+
+}
+
+
+
+class HarmonicIntervalSet {
+
+  static #decomp (n) {
+    const [zero, one] = BigInt(n) === n ? [0n, 1n] : [0, 1], res = [];
+    for (let i = 0; i < allPrimes.length; i++) {
+      if (n === 1) break;
+      res.push(zero);
+      const p = allPrimes[i];
+      while (Common.gcd(n, p) > one) { res[i]++; n /= p }
+    }
+    if (n !== 1) throw new Error("Prime limit too large");
+    return res
+  }
+  static fromLimit (n) { return new HarmonicIntervalSet([[2,1]].concat(Array.from(
+    { length: Math.floor((n - 1) / 2) }, (_, i) => {
+      const n = 2 * i + 3;
+      return [n, 2 ** (31 - Math.clz32(n))]
+    }
+  ))) }
+
+  #M
+  constructor (hs) {
+    if (Matrix.prototype.isPrototypeOf(hs)) {
+      this.#M = hs;
+      return this
+    }
+    if (!(Symbol.iterator in hs) || !hs.values().every(v => Symbol.iterator in v && [...v].length === 2))
+      throw new Error("HarmonicIntervalSet error: must be a list of numerators and denominators");
+    try {
+      let l = 0;
+      const m = hs.map(([n, d]) => {
+        const res = Common.zipWithDefault(HarmonicIntervalSet.#decomp(n), HarmonicIntervalSet.#decomp(d), 0, (a, b) => a - b);
+        l = Math.max(l, res.length);
+        return res
+      });
+      this.#M = new Matrix(m.map(ar => ar.concat(Array(l - ar.length).fill(0)))).tsp() }
+    catch (e) { throw new Error("HarmonicIntervalSet error: could not decompose interval list") }
+  }
+  get repr () { return new Matrix(this.#M) }
+  set repr (_) {}
+
+}
+
+
+
+export { Scale, StepInterval, IntervalStore, ScaleStore, Constraints, Mapping, HarmonicIntervalSet }

@@ -207,14 +207,14 @@ class HexGrid { // TODO: set w, h, theta within HexGrid
       xMin = HexButton.centre(o * g, o * h, this)[0] - r / 2,
       xMax = HexButton.centre((o + 1) * g, (o + 1) * h, this)[0] + r / 2,
       dev = coord => {
-        const {x, y} = HexButton.centre(...coord, this)
+        const [x, y] = HexButton.centre(...coord, this);
         return [ Math.abs(this.h / 2 - y), Math.abs((xMin + xMax) / 2 - x) ]
       };
     this.fillGrid({
       candidate: (g0, h0) => !this.#notes.has(this.coordToRank(g0, h0)) &&
         Common.between(xMin, xMax, HexButton.centre(g0, h0, this)[0]),
       filter: coords => Common.group(coords, ([a, b], [c, d]) => this.coordToRank(a - c, b - d) === 0)
-        .map(enhs => enhs.sort((a, b) => Common.zipWith(dev(a), dev(b), (a, b) => a - b))[0]),
+        .map(enhs => enhs.sort((a, b) => Common.zipWith(dev(a), dev(b), (a, b) => a - b).find(x => x))[0]),
       isGhost: () => false
     });
 
@@ -227,7 +227,7 @@ class HexGrid { // TODO: set w, h, theta within HexGrid
       filter: coords => Common.group(coords.filter(([a, b]) => [-1, 0, 1]
         .every(k => hexes.every(([c, d]) => c !== a + k * g || d !== b + k * h))),
         ([a, b], [c, d]) => this.coordToRank(a - c, b - d) === 0)
-        .map(enhs => enhs.sort((a, b) => Common.zipWith(dev(a), dev(b), (a, b) => a - b))[0]),
+        .map(enhs => enhs.sort((a, b) => Common.zipWith(dev(a), dev(b), (a, b) => a - b).find(x => x))[0]),
       isGhost: () => true
     });
 
