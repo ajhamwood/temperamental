@@ -1,4 +1,5 @@
-import { Common, Iter, MultiSet, Matrix, Index } from "./common.js";
+import { Common, Iter, MultiSet, Index } from "./common.js";
+import Matrix from "./matrix.js";
 
 
 
@@ -1358,12 +1359,47 @@ class Constraints {
 }
 
 
-const allPrimes = [ 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47 ];
+const
+  allPrimes = [ 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47 ],
+  allPrimesBig = allPrimes.map(BigInt);
 class Mapping {
+
+  static #lps = allPrimes.slice(1).map(Math.log2)
+  static simplifyBasis (m) {
+    // Assumes octave unit
+    const lps = this.#lps.slice(0, m.dims[1] - 1);
+    return new Matrix([ ...m ].map(v => this.vecSimplifyBasis(v, lps)))
+  }
+  static vecSimplifyBasis (vec, lps = this.#lps.slice(0, vec.length - 1)) {
+    const v = vec.slice(1); return [1 - Math.ceil(Common.dot(v, lps))].concat(v) }
+
+  static multisetsToMatrix (ms) {
+    const cs = [ ...new Set(Iterator.concat(...ms.map(m => m.repr.keys()))) ];
+    return new Matrix(ms.map(m => cs.map(c => m.repr.get(c) ?? 0)))
+  }
   
-  static matrixToRatio (m) {
-    return [ ...m.tsp() ].map(ps => ps.reduce(([n, d], r, i) =>
-      r > 0 ? [ n * allPrimes[i] ** r, d ] : [ n, d * allPrimes[i] ** -r ], [ 1, 1 ]))
+  static matrixToRatio (m, isOctave = false) {
+    if (isOctave) m = Matrix.concat([
+      [Matrix.id(1), new Matrix([allPrimes.slice(1, m.dims[0]).map(p => Math.clz32(p) - 31)])],
+      [Matrix.zero(m.dims[0] - 1, 1), Matrix.id(m.dims[0] - 1)]
+    ]).mult(m);
+    return [ ...m.tsp() ].map(this.vecToRatio)
+  }
+  static vecToRatio (vec) { return vec.reduce(([n, d], r, i) =>
+    r > 0 ? [ n * allPrimesBig[i] ** BigInt(r), d ] : [ n, d * allPrimesBig[i] ** -BigInt(r) ], [ 1n, 1n ]) }
+
+  static basisToCommas (m) {
+    if (!Matrix.prototype.isPrototypeOf(m)) return null;
+    const { result, inv } = m.tsp().hnf(), res = [...result], cand = [...inv].filter((_, i) => !res[i].some(x => x));
+    return cand.length ? new Matrix(cand).lattice_reduction().result : null
+  }
+
+  static * genCommas (mp) {
+    // Assumes octave unit
+    const
+      cs = [ ...mp[0].repr.keys() ], m = new Matrix(mp.map(ms => cs.map(c => ms.repr.get(c)))).tsp(),
+      ker = Mapping.basisToCommas(m);
+    for (let n = 1;; n++) yield * Iter.manhattanSphere(ker.dims[0], n).map(ar => new Matrix([ar]).mult(ker))
   }
 
   #scale; #harms; #basis
@@ -1424,8 +1460,8 @@ class Mapping {
       [[ { value: oct } ]] = scale.intervals.max, m = this.#basis.repr,
       [ lps ] = [ ...new Matrix([ allPrimes.slice(0, m.dims[0]).map(p => Math.log2(p)) ]).mult(m) ];
     return lps.map(lp => {
-      const [iv] = genericIvs[Math.round(Common.mod(lp, 1) * arity) - 1] ?? []
-      return oct.scalarMultiply(Math.floor(lp)).plus(iv?.value ?? new MultiSet())
+      const [iv] = genericIvs[Math.round(Common.mod(lp, 1) * arity) - 1] ?? [], lp_ = Math.floor(lp);
+      return oct.scalarMultiply(lp_).plus(iv?.value ?? new MultiSet())
     })
   }
 
@@ -1473,6 +1509,63 @@ class Mapping {
       generators: new Map([...soln.tsp()][0].slice(0, cs.length).map((g, i) => [cs[i], g])),
       targets: [...m.mult(T).tsp()].map(gs => MultiSet.from(new Map(gs.flatMap((n, i) => n ? [[cs[i], n]] : []))))
     }
+  }
+
+  // Slow for large scales, but exact
+  enumerateChordalCommas (mp) {
+    const
+      ts = Mapping.simplifyBasis(this.genTargets().tsp()).filterRows(r => {
+        const [n, d] = Mapping.vecToRatio(r);
+        return n * n < d * d * 2n
+      }),
+      cands = new Matrix([...Iterator.concat(...Array.from({ length: 3 }, (_, i) =>
+        Iter.manhattanSphere(ts.dims[0], i + 1)))]).mult(ts),
+      m = [...Mapping.multisetsToMatrix(mp).tsp()], oct = m.map(([v]) => v);
+    // .sort(([a], [b]) => a > b ? 1 : a < b ? -1 : 0);
+    const index = new Index({
+      address: r => Mapping.vecToRatio(Mapping.vecSimplifyBasis(r)),
+      done: ($0, $1, i) => i === 1
+    }).from(Mapping.simplifyBasis(cands.filterRows(r => {
+      const fs = Common.quotient(Common.zipWith(m.map(c => Common.dot(r, c)), oct, (a, b) => a / b));
+      return fs.length === 1 && fs[0] === Math.floor(fs[0])
+    })));
+    return index.keys().filter(([n, d]) => n * n < d * d * 2n).map(k => index.getPath(...k))
+    // [ ...this.basis.repr.solve(new Matrix([...mapping.enumerateChordalCommas(mp)]).tsp()).tsp() ]
+  }
+
+  // Faster for large scales, but needs pruning
+  enumerateChordalCommasApprox (mp) {
+    const
+      ts = this.genTargets(),
+      [, [ps]] = Matrix.partition(ts, [1, ts.dims[0] - 1], [ts.dims[1]]),
+      epsilon = Number.EPSILON ** (1/3),
+      // Min volume enclosing ellipsoid
+      range = ps.ipsolver(epsilon),
+      commasRaw = Mapping.basisToCommas(Mapping.multisetsToMatrix(mp).tsp()).tsp(),
+      [, [commas]] = Matrix.partition(commasRaw, [1, commasRaw.dims[0] - 1], [commasRaw.dims[1]]),
+      R = [...commas.tsp().mult(range).mult(commas).cholesky().tsp()],
+      // Fincke-Pohst search
+      res = [], z = Matrix.fill(ps.dims[0], 1, 0),
+      gen = (i, rem) => {
+        if (i < 0) return res.push([...commas.mult(z).tsp()][0]);
+        const
+          offset = R[i].slice(i + 1).reduce((a, r, j) => a + r * z.elem(i + j + 1, 0), 0),
+          rii = R[i][i],
+          bound = Math.sqrt(Math.max(0, rem + epsilon)),
+          min = Math.ceil(-(bound + offset) / rii),
+          max = Math.floor((bound - offset) / rii);
+        for (let v = min; v <= max; v++) {
+          z.set(i, 0, v);
+          const nextRem = rem - (rii * v + offset) ** 2;
+          if (nextRem >= -epsilon) gen(i - 1, Math.max(0, nextRem))
+        }
+      }
+    gen(commas.dims[1] - 1, 9);
+    const index = new Index({
+      address: r => Mapping.vecToRatio(Mapping.vecSimplifyBasis(r)),
+      done: ($0, $1, i) => i === 1
+    }).from(Mapping.simplifyBasis(new Matrix(res.map(ar => [0].concat(ar)))));
+    return index.keys().filter(([a, b]) => 3n * b > 2n * a).map(k => index.getPath(...k))
   }
 
 }
