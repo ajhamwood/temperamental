@@ -359,8 +359,9 @@ class Scale {
   get mode () { return this.#mode ?? (this.mode = this.primeMode) }
   get genericIvs () { return this.#intervals && this.#mode ? this.#givsInMode.slice() : (this.intervals, this.mode, this.#givsInMode.slice()) }
   set genericIvs (_) {}
-  getIvRanks (iv) {
-    iv = this.intervals.getWord(iv) ?? this.intervals.get(iv) ?? iv;
+  // In current mode
+  getIvRanks (iv) { // MultiSet or StepInterval
+    iv = this.intervals.getBag(iv) ?? this.intervals.get(iv);
     if (!this.#ivRanks) {
       const { mode } = this;
       this.#ivRanks = new Map();
@@ -1426,78 +1427,92 @@ class Temp {
   get basis () { return this.#basis }
   set basis (_) {}
 
-  // TBD: withMapping
   #mapping
-  #setMapping ({ harms, mapping }) {
+  #setMapping ({ harms, mapping: m }) {
     this.#setHarms(harms);
-    this.mapping = mapping
-  }
-  get mapping () { return this.#mapping }
-  set mapping (m) {
     if (!Array.isArray(m) || m.length !== this.#basis.repr.dims[0] || !m.every(ms => MultiSet.prototype.isPrototypeOf(ms)))
       throw new Error("Temp error: mapping must be a list of interval MultiSets corresponding to the harmonic basis");
-    this.#mapping = m
+    this.#mapping = m;
+    this.#vecToIv();
   }
+  get mapping () { return this.#mapping }
+  set mapping (_) {}
+  withMapping (m) { return new Temp({ scale: this.#scale, harms: this.#harms, mapping: m }) }
+
   #generators
   get generators () { return this.#mapping ? (this.#generators ??= this.solve()) : null }
   set generators (_) {}
 
-  #keyNames
-  getKeyNames (m) {
-    if (!this.#mapping || !MultiSet.prototype.isPrototypeOf(m)) return null;
-    if (this.#keyNames == null) {
-      const
-        { intervals } = this.#scale, [[ { value: oct } ]] = intervals.max,
-        cs = Scale.wordChars.slice(0, this.#scale.variety).split(""),
-        m = this.#mapping.map(iv => cs.map(g => iv.repr.get(g) ?? 0)),
-        vecToIv = r => {
-          const ms = MultiSet.from(new Map(cs.flatMap((c, i) => {
-            const x = r.reduce((a, v, j) => a + v * m[j][i], 0);
-            return x ? [[ c, x ]] : []
-          })));
-          return ms.minusSat(oct.scalarMultiply(ms.divSat(oct)))
-        },
-        ix = new Index({ address: ([m]) => [m], cmp: (a, b) => a.equal(b) }),
-        hm = this.#harms.repr.tsp(),
-        [, [hs]] = Matrix.partitionRaw(hm, [1, hm.dims[0] - 1], [hm.dims[1]]),
-        hIvs = hs.concat(hs.map(r => vecToIv(r.map((v, i) => !i - v)))),
-        s = new Setoid((a, b) => Common.zipCmp(a.slice(1), b.slice(1)));
-      for (const r of this.harmonicIntervals.tsp()) {
-        const iv = vecToIv(r);
-        ix.hasPath(iv) ? ix.get([iv])[1].insert(r) : ix.insert([iv, s.from([r])])
-      }
-      let cur = [...ix].map(([, r]) => r), rem = new Setoid((a, b) => a.equal(b));
-      while (rem.size !== (rem = rem.from(intervals.values().flatMap(iv => ix.hasPath(iv.value) ? [] : [iv.value]))).size && rem.size > 1)
-        for (const vecs0 of cur) for (const vec0 of vecs0) for (const vec1 of hIvs) {
-          const vec = Common.zipWith(vec0, vec1), iv = vecToIv(vec);
-          if (rem.has(iv)) ix.hasPath(iv) ? ix.get([iv])[1].insert(vec) : ix.insert([iv, s.from([vec])])
-        }
-      this.#keyNames = new Map(intervals.values().flatMap(iv => {
-        if (!ix.hasPath(iv.value)) return [];
-        const labels = [];
-        for (const r of ix.getPath(iv.value)[1]) {
-          // if (Math.hypot(...r.slice(2)) > Math.SQRT2) continue;
-          const
-            vector = Temp.vecSimplifyBasis(r), [n, d] = vecToDecomp(vector),
-            { accid, ...labelStrings } = Common.noteFromFactors([n, d]);
-          let keyClass = Common.between(6, 10, Common.mod(accid[3], 12)) ? "black" : "white";
-          const ot = n.findLast(([p]) => p !== 3);
-          if (ot) keyClass += ot[0] + "o";
-          const ut = d.findLast(([p]) => p !== 3);
-          if (ut) keyClass += ut[0] + "u";
-          labels.push({ ...labelStrings, keyClass, interval: [n, d], vector })
-        }
-        return [[iv, labels]]
-      }))
+  #ivsByVec; #vecsByIv; #keyNames
+  toIv (vec) { return (this.#ivsByVec ??= this.#computeMappingData().ivsByVec)?.get(vec)[1] }
+  toVec (iv) { return (this.#vecsByIv ??= this.#computeMappingData().vecsByIv)?.get([iv])[1] }
+  getKeyNames (iv) { // MultiSet or StepInterval
+    const { intervals } = this.#scale;
+    if (!StepInterval.prototype.isPrototypeOf(iv = intervals.getBagIv(iv) ?? iv)) return null;
+    return (this.#keyNames ??= this.#computeMappingData().keyNames).get(intervals.getIv(iv))
+  }
+  #computeMappingData = () => {
+    if (!this.#mapping) return {};
+    const
+      { intervals } = this.#scale, hm = this.#harms.repr.tsp(),
+      [, [hs]] = Matrix.partitionRaw(hm, [1, hm.dims[0] - 1], [hm.dims[1]]),
+      hIvs = hs.concat(hs.map(r => this.#vecToIv(r.map((v, i) => !i - v)))),
+      ivCmp = (a, b) => a.equal(b),
+      i2v = new Index({ address: ([m]) => [m], cmp: ivCmp }),
+      v2i = new Index({ address: ([[, ...v]]) => v, done: ($0, $1, i) => i === hm.dims[0] - 2 }),
+      vecSetoid = new Setoid((a, b) => Common.zipCmp(a.slice(1), b.slice(1)));
+    for (const r of this.harmonicIntervalVecs.tsp()) {
+      const iv = this.#vecToIv(r);
+      i2v.hasPath(iv) ? i2v.get([iv])[1].insert(r) : i2v.insert([iv, vecSetoid.from([r])]);
+      v2i.insert([r, iv])
     }
-    return this.#keyNames.get(this.#scale.intervals.getBagIv(m))
+    let cur = [...i2v].map(([, r]) => r), rem = new Setoid(ivCmp);
+    while (rem.size !== (rem = rem.from(intervals.values().flatMap(iv => i2v.hasPath(iv.value) ? [] : [iv.value]))).size && rem.size > 1)
+      for (const vecs0 of cur) for (const vec0 of vecs0) for (const vec1 of hIvs) {
+        const vec = Temp.vecSimplifyBasis(Common.zipWith(vec0, vec1)), iv = this.#vecToIv(vec);
+        if (rem.has(iv)) {
+          i2v.hasPath(iv) ? i2v.get([iv])[1].insert(vec) : i2v.insert([iv, vecSetoid.from([vec])]);
+          v2i.insert([vec, iv])
+        }
+      }
+    const keyNames = new Map(intervals.values().flatMap(iv => {
+      if (!i2v.hasPath(iv.value)) return [];
+      const labels = [];
+      for (const vector of i2v.getPath(iv.value)[1]) {
+        const [n, d] = vecToDecomp(vector), { accid, ...labelStrings } = Common.noteFromFactors([n, d]);
+        let keyClass = Common.between(6, 10, Common.mod(accid[3], 12)) ? "black" : "white";
+        const ot = n.findLast(([p]) => p !== 3);
+        if (ot) keyClass += ot[0] + "o";
+        const ut = d.findLast(([p]) => p !== 3);
+        if (ut) keyClass += ut[0] + "u";
+        labels.push({ ...labelStrings, keyClass, interval: [n, d], vector })
+      }
+      return [[iv, labels]]
+    }));
+    return (this.#computeMappingData = () => ({ ivsByVec: v2i, vecsByIv: i2v, keyNames }))()
+  }
+  #vecToIv = () => {
+    if (!this.#mapping) return this.#vecToIv = () => {};
+    const
+      [[ { value: oct } ]] = this.#scale.intervals.max,
+      cs = Scale.wordChars.slice(0, this.#scale.variety).split(""),
+      m = this.#mapping.map(iv => cs.map(g => iv.repr.get(g) ?? 0));
+    return this.#vecToIv = r => {
+      const ms = MultiSet.from(new Map(cs.flatMap((c, i) => {
+        const x = r.reduce((a, v, j) => a + v * m[j][i], 0);
+        return x ? [[ c, x ]] : []
+      })));
+      return ms.minusSat(oct.scalarMultiply(ms.divSat(oct)))
+    }
   }
 
   // All unique intervals on the standard octave formed by taking one harmonic up and one down
-  #hIvs
-  get harmonicIntervals () { return this.#hIvs ??= this.#genHIvs() }
+  #hIvs; #hIvVecs
+  get harmonicIntervals () { return this.#mapping ? (this.#hIvs ??= this.#genHIvs().hIvs) : null }
   set harmonicIntervals (_) {}
-  #genHIvs () {
+  get harmonicIntervalVecs () { return this.#mapping ? (this.#hIvVecs ??= this.#genHIvs().hIvVecs) : null }
+  set harmonicIntervalVecs (_) {}
+  #genHIvs = () => {
     const
       m = this.#harms.repr, T = [ Array(m.dims[0]).fill(0).with(0, 1) ],
       [ lps ] = [ ...new Matrix([ allPrimes.slice(0, m.dims[0]).map(p => Math.log2(p)) ]).mult(this.#basis.repr) ];
@@ -1509,7 +1524,19 @@ class Temp {
         const Tij1 = Tij0.map((v, i) => !i - v);
         if (T.every(ar => Common.arrCmp(ar, Tij1))) T.push(Tij1)
       }
-    return new Matrix(T).tsp()
+    const hIvs = Common.quotient(T.map(this.#vecToIv), (a, b) => a.equal(b)).filter(iv => iv.size);
+    return (this.#genHIvs = () => ({ hIvs, hIvVecs: Temp.simplifyBasis(new Matrix(T)).tsp() }))()
+  }
+
+  #preimages
+  get preimages () { return (this.#preimages ??= this.#genPreimages())[this.#scale.mode] }
+  set preimages (_) {}
+  #genPreimages () {
+    const
+      scale = this.#scale, { intervals } = scale, s = new Setoid((a, b) => a.equal(b)),
+      hIvs = s.from(this.harmonicIntervals.map(m => intervals.getBagIv(m))),
+      ivss = Array.from({ length: scale.modeCount }, (_, i) => s.from(intervals.values().filter(iv => iv.degrees.has(i))));
+    return ivss.map(ivs => ivs.intersection(hIvs))
   }
 
   // Interval size ranges
