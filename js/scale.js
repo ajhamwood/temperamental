@@ -544,7 +544,7 @@ class Scale {
 
     const
       embeddingScale = this.#embeddingScale = ScaleStore.get(w)?.scale ?? new Scale({ word: w }),
-      gens = embedding.entries().map(([c, m]) => [...embeddingScale.intervals.getBag(m)][0]),
+      gens = embedding.values().map(m => [...embeddingScale.intervals.getBag(m)][0]),
       store = embeddingScale.intervals.substore(gens);
     if (store.isTotalOrder) {
       const
@@ -612,62 +612,58 @@ class Scale {
       }).insertEq(eq).insertLt(lt) })
   }
 
-  allAncestors (sv = this.variety) {
+  allRelatedScales (sv = this.variety) {
     const
-      ivs = Array.from(this.intervals.generic), { mode, arity, modeCount } = this, patterns = [],
+      ivs = Array.from(this.intervals.generic), { mode, arity, modeCount } = this,
       // modeMap: [unique [outerMode, innerMode]]
-      rec = (mapping, mode, offset, pos) => {
-        if (offset === arity) {
-          const m = mapping.entries().toArray().sort(([a], [b]) => b - a);
-          if (pos >= mapping.size) {
-            const newMapping = m.map(([ivIx]) => ivIx);
-            let i = 0, ix, word = "";
-            while ((ix = m.findIndex(([, poss]) => poss[0] === i)) !== -1) {
-              m[ix][1].shift();
-              word += Scale.wordChars[ix];
-              i++
-            }
-            const wMode = Scale.findMode([...word].reverse().join(""));
-            for (const { word, mapping, modeMap } of patterns) {
-              if (!Common.zipCmp(mapping, newMapping)) continue;
-              const ix = wMode([...word].reverse().join(""));
-              if (!~ix) continue;
-              return modeMap.push([ mode, ix ])
-            }
-            patterns.push({ modeMap: [[ mode, 0 ]], mapping: newMapping, word })
+      patterns = new Index({
+        address: ({ mapping: m, word }) => [word].concat(m),
+        cmp: (a, b, i) => i ? a.equal(b) : ~Scale.findMode(a)(b)
+      }),
+      rec = (mapping, mode, offsets, pos) => {
+        if (offsets.length > 1 && !offsets.at(-1)) {
+          const m = [...mapping];
+          let i = 0, ix, w = "";
+          while (~(ix = m.findIndex(([, poss]) => poss[0] === i))) {
+            m[ix][1].shift();
+            w += Scale.wordChars[ix];
+            i++
           }
+          const
+            { word, renaming, mode: mo } = Scale.normaliseWord(w),
+            nextM = renaming.entries().reduce((ar, [from, to]) => ar.with(Scale.wordChars.indexOf(to),
+              m[Scale.wordChars.indexOf(from)][0]), Array(renaming.size)),
+            item = patterns.getPath(word, ...nextM);
+          let nextMM = [ , 0 ];
+          item ?
+            item.modeMap.push(nextMM = nextMM.with(1,
+              Scale.findMode([...word].reverse().join(""))([...item.word].reverse().join("")))) :
+            patterns.insert({ mapping: nextM, word, modeMap: [nextMM] });
+          nextMM.splice(0, 2, Common.mod(mode - storeMode, modeCount), Common.mod(nextMM[1] - mo, word.length));
           return
         }
-        let i = 1;
-        while (offset + i <= arity) {
-          this.mode = mode + offset;
+        let i = 0;
+        while (++i <= arity) {
+          const offset = Common.mod(offsets.at(-1) + i, arity);
+          if (offset && offsets.includes(offset)) continue;
+          this.mode = mode + offsets.at(-1);
           const
-            ivIx = ivs.indexOf(this.genericIvs[i - 1]),
+            giv = this.genericIvs[i - 1], [iv] = giv,
             m = new Map(mapping.entries().map(([k, v]) => [k, v.slice()]));
-          if (~ivIx && (m.has(ivIx) || m.size < sv)) {
-            m.set(ivIx, (m.get(ivIx) ?? []).concat(pos));
-            rec(m, mode, offset + i, pos + 1)
+          if (~ivs.includes(giv) && (m.has(iv.value) || m.size < sv)) {
+            m.getOrInsert(iv.value, []).push(pos);
+            rec(m, mode, offsets.concat(offset), pos + 1)
           }
-          i++
         }
       };
     this.mode = 0;
-    const { word } = this, { mode: offset = 0 } = ScaleStore.getMode(word) ?? {};
+    const { mode: storeMode = 0 } = ScaleStore.getMode(this.word) ?? {}
     for (let i = 0; i < modeCount; i++) {
-      rec(new Map(), i, 0, 0);
+      rec(new Map(), i, [0], 0);
       this.mode = i + 1
     }
     if (mode) this.mode = mode;
-    return patterns.map(({ word: w, modeMap, mapping: m }) => {
-      const { word: wr, renaming, mode: mo } = Scale.normaliseWord(w);
-      if (word === wr) return;
-      return {
-        word: wr,
-        mapping: renaming.entries().reduce((ar, [from, to]) => ar.with(Scale.wordChars.indexOf(to),
-          [...ivs[m[Scale.wordChars.indexOf(from)]]][0].value), Array(renaming.size)),
-        modeMap: modeMap.map(([o, i]) => [ Common.mod(o - offset, modeCount), Common.mod(i - mo, wr.length) ]).sort()
-      }
-    }).filter(Boolean).sort(({ word: w0 }, { word: w1 }) => w1.length - w0.length).values();
+    return [...patterns].sort(({ word: w0 }, { word: w1 }) => w1.length - w0.length).values()
   }
 
   // // TODO: genGensByComp -> billiards -> filter by inclusion, collect modes
@@ -1031,7 +1027,7 @@ class ScaleStore {
   // graph vertices must be referentially equal to mapping elements
   static #addData ({ sOut, sIn, mapping, ...edgeData }) {
     const { str: str0, scale: sc0 } = sOut, { str: str1 } = sIn;
-    if (str0.length <= str1.length) return null;
+    if (str0.length < str1.length) return null;
     const
       { data } = ScaleStore,
       s0 = ScaleStore.get(str0) ?? (ScaleStore.#vertices.push(sOut = { str: str0 }), sOut),
@@ -1086,7 +1082,9 @@ class ScaleStore {
   static #cmpHelper (s0, s1, mappings, visited) {
     if (s0 === s1) return mappings;
     const s = visited.get(s0) ?? [];
-    visited.set(s0, s.concat(mappings = mappings.filter(m0 => !s.some(m1 => ScaleStore.#indexEq(m0, m1)))));
+    if ((mappings = mappings.filter(m0 => m0?.every(m => m.size < s0.length) &&
+      !s.some(m1 => ScaleStore.#indexEq(m0, m1)))).length === 0) return [];
+    visited.set(s0, s.concat(mappings));
     let nextMappings = [];
     for (const [ next, data ] of ScaleStore.data.get(s0)?.out ?? []) {
       const comps = Iter.cartProd([ mappings, data.map(({ mapping }) => mapping) ])
@@ -1164,18 +1162,18 @@ class ScaleStore {
   // Generates scales
   // TODO incorporate Scale generators
   // TODO return substore?
-  static allAncestors (sc, sv) {
+  static allRelatedScales (sc, sv) {
     if (typeof sc === "string") sc = ScaleStore.get(sc).scale ?? new Scale({ word: sc });
     if (parseInt(sv) !== sv) sv = sc.variety;
     const v = ScaleStore.get(sc.word);
-    if (v?.cached) return ScaleStore.#allAncestors(sc.word, sc.word, new Map([[ v, [] ]]));
-    const result = sc.allAncestors(sv).toArray();
+    if (v?.cached) return ScaleStore.#allRelatedScales(sc.word, sc.word, new Map([[ v, [] ]]));
+    const result = sc.allRelatedScales(sv).toArray();
     for (const { word: wr, mapping, modeMap } of result)
       ScaleStore.#addData({ sOut: { str: sc.word, scale: sc }, sIn: { str: wr }, mapping, modeMap })
     ScaleStore.#markCached(ScaleStore.get(sc.word));
     return result
   }
-  static * #allAncestors (strInit, strV, visited) {
+  static * #allRelatedScales (strInit, strV, visited) {
     const v = ScaleStore.get(strV),
       { in: _, out } = ScaleStore.data.get(v) ?? {},
       s = visited.get(strV) ?? [], newPaths = [];
@@ -1185,10 +1183,10 @@ class ScaleStore {
         if (mapping) yield { word: strV, mapping, ...edgeData }
       }
     visited.set(strV, Common.quotient(s.concat(newPaths), ScaleStore.#indexEq));
-    for (const [ { str } ] of out) yield * ScaleStore.#allAncestors(strInit, str, visited)
+    for (const [ { str } ] of out) yield * ScaleStore.#allRelatedScales(strInit, str, visited)
   }
   static addDescendant (sc, ranks) {
-    if (typeof sc === "string") sc = ScaleStore.get(w)?.scale ?? new Scale({ word: sc });
+    if (typeof sc === "string") sc = ScaleStore.get(sc)?.scale ?? new Scale({ word: sc });
     else if (typeof ranks === "undefined") ({ ranks } = sc);
     if (!ranks) return null;
     const { word, mapping } = Scale.ranksToMapping(ranks);
@@ -1214,7 +1212,7 @@ class ScaleStore {
   static cacheAll () {
     const vs = ScaleStore.data.keys().filter(({ cached }) => !cached).toArray()
       .sort(({ str: str0 }, { str: str1 }) => str0.length - str1.length);
-    for (const { str } of vs) ScaleStore.allAncestors(str);
+    for (const { str } of vs) ScaleStore.allRelatedScales(str);
     if (ScaleStore.data.keys().filter(({ cached }) => !cached).toArray().length !== vs.length) ScaleStore.cacheAll()
   }
 

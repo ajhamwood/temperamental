@@ -736,13 +736,13 @@ class Index {
   static group = (index, gen, equiv = x => [x], comb = (a, b) => b) => 
     (gen.forEach(v0 => comb(index.get(equiv(v0).find(v1 => index.has(v1))), v0)), [...index])
 
-  static #zipCmp = (a1, a2, cmp = (a, b) => a === b) => a1.length === a2.length && a1.every((v, i) => cmp(v, a2[i], i, a1))
+  static #zipCmp = (a1, a2, cmp) => a1.length === a2.length && a1.every((v, i) => cmp(v, a2[i], i, a1))
 
   #rawMap = new Map(); #addrFn; #doneFn; #cmpFn
   constructor ({ address, done, cmp }) {
     this.#addrFn = address ?? (x => [x]);
-    this.#doneFn = done ?? (() => true)
-    this.#cmpFn = cmp
+    this.#doneFn = done ?? (() => false)
+    this.#cmpFn = cmp ?? ((a, b) => a === b)
   }
 
   [Symbol.iterator] = this.values
@@ -761,10 +761,10 @@ class Index {
   collect (fn) {
     const self = this, gen = function * (m, i, path) {
       if (Map.prototype.isPrototypeOf(m)) for (const [k, v] of m)
-        if (self.#doneFn(k, v, i, path)) yield v;
-        else if (fn(k, v, i, path)) yield [path.concat(k), gen(v, i + 1, path.concat(k))]
+        if (self.#doneFn(k, v, i, path)) yield { value: v };
+        else if (fn(k, v, i, path)) yield { path: path.concat(k), cont: gen(v, i + 1, path.concat(k)) }
         else yield * gen(v, i + 1, path.concat(k));
-      else yield m
+      else yield { value: m }
     }
     return gen(this.#rawMap, 0, [])
   }
