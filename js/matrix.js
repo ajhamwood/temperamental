@@ -229,7 +229,7 @@ class Matrix {
     if (this.dims[0] !== this.dims[1] || this.dims[1] !== m.dims[0]) return null;
     const { L, U } = this.ludecomp();
     if (L == null) return null;
-    return Matrix.solveRaw(m, L, U)
+    return Matrix.solveRaw(L, U, m)
   }
 
   // Row echelon form + independent row set
@@ -457,4 +457,4 @@ class Matrix {
 
 
 
-export default Matrix
+export { Matrix }

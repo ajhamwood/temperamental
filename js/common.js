@@ -20,6 +20,7 @@ class Common {
   }
   static sum = ar => ar.reduce((a, b) => a + b, 0)
   static bigMax = ar => ar.reduce((a, b) => a > b ? a : b)
+  static bigSort = (ar, fn = (a, b) => a - b) => ar.sort((a, b) => Number(fn(a, b)))
   static maxBy = (ar, fn = x => x) => ar.reduce(([x, a, b], y) => (b = fn(y)) <= a ? [x, a] : [y, b], [,])[0]
   static minBy = (ar, fn = x => x) => ar.reduce(([x, a, b], y) => (b = fn(y)) >= a ? [x, a] : [y, b], [,])[0]
   static LTE = (a1, a2) => [a1, a2].sort()[1].every((v, i) => v === a2[i])
@@ -109,7 +110,6 @@ class Common {
   })
 
   static tenneyNorm = m => Math.hypot(...m.entries().map(([b, v]) => b * v))
-  // static tenneyNorm = m => Math.sqrt(m.entries().reduce((acc, [b, v]) => acc + (b * v) ** 2, 0))
   static weilNorm = (m, k = 1) => Math.sqrt(this.tenneyNorm(m) ** 2 + (k * m.entries().reduce((acc, [b, v]) => acc + b * v, 0)) ** 2)
 
   static colourMix = (hc1, hc2, t) => {
@@ -150,16 +150,17 @@ class Common {
             43: [[[3, 1], [43, 1]], []],
             47: [[[47, 1]], [[3, 6]]],
             53: [[[3, 3]], [[53, 1]]]
-          };
+          },
+          clone = f => f.map(s => s.map(([p, rad]) => [p, rad]));
     return factors => {
       const accid = {};
-      factors = structuredClone(factors);
+      factors = clone(factors)
       const
         { mod, bigLog2, comp } = Common,
         logHigh = mod((bigLog2(comp(factors[0])) - bigLog2(comp(factors[1]))), 1) > .5;
 
       // Factorise out commas
-      structuredClone(factors).forEach((d, i) => {
+      clone(factors).forEach((d, i) => {
         d.forEach(([p, rad]) => {
           if (p === 3) return;
           const tone = hejiRatios[p].findIndex(side => ~side.findIndex(([q]) => p === q));
@@ -172,7 +173,7 @@ class Common {
       });
 
       // Normalise to Pythagorean key
-      factors[1].forEach(([p, rad], i, dc1) => {
+      factors[1].forEach(([p, rad], i) => {
         const j = factors[0].findIndex(([q]) => p === q);
         if (!~j) return;
         const qrad = factors[0][j][1];

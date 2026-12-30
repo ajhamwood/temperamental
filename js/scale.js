@@ -1,5 +1,5 @@
-import { Common, Iter, MultiSet, Index } from "./common.js";
-import Matrix from "./matrix.js";
+import { Common, Iter, MultiSet, Setoid, Index } from "./common.js";
+import { Matrix } from "./matrix.js";
 
 
 
@@ -254,9 +254,7 @@ class Scale {
     else if (pattern) this.#setPattern({ pattern, constraints });
     else if (word) this.#setWord({ word, constraints });
     else throw new Error("Scale error: must provide string as either word or pattern");
-    if (parseInt(mode) === mode) this.mode = mode;
-
-    return this
+    if (parseInt(mode) === mode) this.mode = mode
   }
   #repr () {
     const opt = {};
@@ -381,7 +379,6 @@ class Scale {
   get composition () { return MultiSet.from(this.#composition ??=
     new MultiSet(Common.group(this.#word.split("")).map(ar => ar.length))) }
   set composition (_) {}
-  #variety;
   get variety () { return this.composition.size }
   set variety (_) {}
   #modeCount;
@@ -1361,8 +1358,11 @@ class Constraints {
 
 const
   allPrimes = [ 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47 ],
-  allPrimesBig = allPrimes.map(BigInt);
-class Mapping {
+  allPrimesBig = allPrimes.map(BigInt),
+  vecToDecomp = ([, ...v]) => v.reduce(([n, d], rad, i) => rad > 0 ?
+    [n.concat([[allPrimes[i + 1], rad]]), d] : rad < 0 ?
+    [n, d.concat([[allPrimes[i + 1], -rad]])] : [n, d], [[], []]);
+class Temp {
 
   static #lps = allPrimes.slice(1).map(Math.log2)
   static simplifyBasis (m) {
@@ -1398,27 +1398,119 @@ class Mapping {
     // Assumes octave unit
     const
       cs = [ ...mp[0].repr.keys() ], m = new Matrix(mp.map(ms => cs.map(c => ms.repr.get(c)))).tsp(),
-      ker = Mapping.basisToCommas(m);
+      ker = Temp.basisToCommas(m);
     for (let n = 1;; n++) yield * Iter.manhattanSphere(ker.dims[0], n).map(ar => new Matrix([ar]).mult(ker))
   }
 
-  #scale; #harms; #basis
-  constructor ({ scale, harms }) {
+  #scale
+  constructor ({ scale, harms, mapping }) {
     if (!Scale.prototype.isPrototypeOf(scale))
-      throw new Error("Mapping error: scale must be Scale object");
+      throw new Error("Temp error: scale must be Scale object");
     this.#scale = scale;
+    if (mapping) this.#setMapping({ harms, mapping });
+    else this.#setHarms(harms);
+  }
+  get scale () { return this.#scale }
+  set scale (_) {}
+
+  #harms; #basis
+  #setHarms (harms) {
     if (!HarmonicIntervalSet.prototype.isPrototypeOf(harms))
-      throw new Error("Mapping error: harms must be HarmonicIntervalSet object");
+      throw new Error("Temp error: harms must be HarmonicIntervalSet object");
     this.#harms = harms;
     const ht = harms.repr.tsp(), { inds } = ht.ref();
     this.#basis = new HarmonicIntervalSet(new Matrix([ ...ht ].filter((_, i) => inds.includes(i))).tsp())
   }
-  get scale () { return this.#scale }
-  set scale (_) {}
   get harms () { return this.#harms }
   set harms (_) {}
   get basis () { return this.#basis }
   set basis (_) {}
+
+  // TBD: withMapping
+  #mapping
+  #setMapping ({ harms, mapping }) {
+    this.#setHarms(harms);
+    this.mapping = mapping
+  }
+  get mapping () { return this.#mapping }
+  set mapping (m) {
+    if (!Array.isArray(m) || m.length !== this.#basis.repr.dims[0] || !m.every(ms => MultiSet.prototype.isPrototypeOf(ms)))
+      throw new Error("Temp error: mapping must be a list of interval MultiSets corresponding to the harmonic basis");
+    this.#mapping = m
+  }
+  #generators
+  get generators () { return this.#mapping ? (this.#generators ??= this.solve()) : null }
+  set generators (_) {}
+
+  #keyNames
+  getKeyNames (m) {
+    if (!this.#mapping || !MultiSet.prototype.isPrototypeOf(m)) return null;
+    if (this.#keyNames == null) {
+      const
+        { intervals } = this.#scale, [[ { value: oct } ]] = intervals.max,
+        cs = Scale.wordChars.slice(0, this.#scale.variety).split(""),
+        m = this.#mapping.map(iv => cs.map(g => iv.repr.get(g) ?? 0)),
+        vecToIv = r => {
+          const ms = MultiSet.from(new Map(cs.flatMap((c, i) => {
+            const x = r.reduce((a, v, j) => a + v * m[j][i], 0);
+            return x ? [[ c, x ]] : []
+          })));
+          return ms.minusSat(oct.scalarMultiply(ms.divSat(oct)))
+        },
+        ix = new Index({ address: ([m]) => [m], cmp: (a, b) => a.equal(b) }),
+        hm = this.#harms.repr.tsp(),
+        [, [hs]] = Matrix.partitionRaw(hm, [1, hm.dims[0] - 1], [hm.dims[1]]),
+        hIvs = hs.concat(hs.map(r => vecToIv(r.map((v, i) => !i - v)))),
+        s = new Setoid((a, b) => Common.zipCmp(a.slice(1), b.slice(1)));
+      for (const r of this.harmonicIntervals.tsp()) {
+        const iv = vecToIv(r);
+        ix.hasPath(iv) ? ix.get([iv])[1].insert(r) : ix.insert([iv, s.from([r])])
+      }
+      let cur = [...ix].map(([, r]) => r), rem = new Setoid((a, b) => a.equal(b));
+      while (rem.size !== (rem = rem.from(intervals.values().flatMap(iv => ix.hasPath(iv.value) ? [] : [iv.value]))).size && rem.size > 1)
+        for (const vecs0 of cur) for (const vec0 of vecs0) for (const vec1 of hIvs) {
+          const vec = Common.zipWith(vec0, vec1), iv = vecToIv(vec);
+          if (rem.has(iv)) ix.hasPath(iv) ? ix.get([iv])[1].insert(vec) : ix.insert([iv, s.from([vec])])
+        }
+      this.#keyNames = new Map(intervals.values().flatMap(iv => {
+        if (!ix.hasPath(iv.value)) return [];
+        const labels = [];
+        for (const r of ix.getPath(iv.value)[1]) {
+          // if (Math.hypot(...r.slice(2)) > Math.SQRT2) continue;
+          const
+            vector = Temp.vecSimplifyBasis(r), [n, d] = vecToDecomp(vector),
+            { accid, ...labelStrings } = Common.noteFromFactors([n, d]);
+          let keyClass = Common.between(6, 10, Common.mod(accid[3], 12)) ? "black" : "white";
+          const ot = n.findLast(([p]) => p !== 3);
+          if (ot) keyClass += ot[0] + "o";
+          const ut = d.findLast(([p]) => p !== 3);
+          if (ut) keyClass += ut[0] + "u";
+          labels.push({ ...labelStrings, keyClass, interval: [n, d], vector })
+        }
+        return [[iv, labels]]
+      }))
+    }
+    return this.#keyNames.get(this.#scale.intervals.getBagIv(m))
+  }
+
+  // All unique intervals on the standard octave formed by taking one harmonic up and one down
+  #hIvs
+  get harmonicIntervals () { return this.#hIvs ??= this.#genHIvs() }
+  set harmonicIntervals (_) {}
+  #genHIvs () {
+    const
+      m = this.#harms.repr, T = [ Array(m.dims[0]).fill(0).with(0, 1) ],
+      [ lps ] = [ ...new Matrix([ allPrimes.slice(0, m.dims[0]).map(p => Math.log2(p)) ]).mult(this.#basis.repr) ];
+    for (let i = 0; i < m.dims[1] - 1; i++)
+      for (let j = i + 1; j < m.dims[1]; j++) {
+        const Tij0 = Array.from({ length: m.dims[0] }, (_, k) => m.elem(k, i) - m.elem(k, j));
+        Tij0[0] -= Math.floor(Tij0.reduce((v, r, i) => v + r * lps[i], 0));
+        if (T.every(ar => Common.arrCmp(ar, Tij0))) T.push(Tij0);
+        const Tij1 = Tij0.map((v, i) => !i - v);
+        if (T.every(ar => Common.arrCmp(ar, Tij1))) T.push(Tij1)
+      }
+    return new Matrix(T).tsp()
+  }
 
   // Interval size ranges
   #concreteRanges;
@@ -1438,22 +1530,6 @@ class Mapping {
     return result
   }
 
-  // All unique intervals on the standard octave formed by taking one harmonic up and one down
-  genTargets () {
-    const
-      m = this.#harms.repr, T = [ Array(m.dims[0]).fill(0).with(0, 1) ],
-      [ lps ] = [ ...new Matrix([ allPrimes.slice(0, m.dims[0]).map(p => Math.log2(p)) ]).mult(this.#basis.repr) ];
-    for (let i = 0; i < m.dims[1] - 1; i++)
-      for (let j = i + 1; j < m.dims[1]; j++) {
-        const Tij0 = Array.from({ length: m.dims[0] }, (_, k) => m.elem(k, i) - m.elem(k, j));
-        Tij0[0] -= Math.floor(Tij0.reduce((v, r, i) => v + r * lps[i], 0));
-        if (T.every(ar => Common.arrCmp(ar, Tij0))) T.push(Tij0);
-        const Tij1 = Tij0.map((v, i) => !i - v);
-        if (T.every(ar => Common.arrCmp(ar, Tij1))) T.push(Tij1)
-      }
-    return new Matrix(T).tsp()
-  }
-
   uniformMapping () {
     const
       scale = this.#scale, { genericIvs, arity } = scale,
@@ -1467,7 +1543,8 @@ class Mapping {
 
   // For now, assumes initial basis is always equal to 2
   // mapping: [MultiSet] (corresponds to bases)
-  solve ({ mapping, held = [0], targets = Matrix.id(mapping.length), weight = false }) {
+  solve ({ mapping = this.mapping, held = [0], targets = this.harmonicIntervals, weight = false } = {}) {
+    if (mapping == null) return null;
     const cs = [...mapping[0].keys()], basis = this.#basis.repr;
     let
       T = new Matrix(targets),
@@ -1505,27 +1582,25 @@ class Mapping {
       B = j.mult(Matrix.concat([[targets.mult(mt.tsp()), h]])),
       A = Matrix.concat([[mt.mult(mt.tsp()), mh], [mh.tsp(), Matrix.zero(mh.dims[1], mh.dims[1])]]),
       soln = A.solve(B.tsp());
-    return soln === null ? null : {
-      generators: new Map([...soln.tsp()][0].slice(0, cs.length).map((g, i) => [cs[i], g])),
-      targets: [...m.mult(T).tsp()].map(gs => MultiSet.from(new Map(gs.flatMap((n, i) => n ? [[cs[i], n]] : []))))
-    }
+    return soln === null ? null : new Map([...soln.tsp()][0].slice(0, cs.length).map((g, i) => [cs[i], g]))
   }
 
   // Slow for large scales, but exact
-  enumerateChordalCommas (mp) {
+  // TODO search half space only
+  enumerateChordalCommas (mp = this.mapping) {
+    if (mp == null) return null;
     const
-      ts = Mapping.simplifyBasis(this.genTargets().tsp()).filterRows(r => {
-        const [n, d] = Mapping.vecToRatio(r);
+      ts = Temp.simplifyBasis(this.harmonicIntervals.tsp()).filterRows(r => {
+        const [n, d] = Temp.vecToRatio(r);
         return n * n < d * d * 2n
       }),
       cands = new Matrix([...Iterator.concat(...Array.from({ length: 3 }, (_, i) =>
         Iter.manhattanSphere(ts.dims[0], i + 1)))]).mult(ts),
-      m = [...Mapping.multisetsToMatrix(mp).tsp()], oct = m.map(([v]) => v);
-    // .sort(([a], [b]) => a > b ? 1 : a < b ? -1 : 0);
+      m = [...Temp.multisetsToMatrix(mp).tsp()], oct = m.map(([v]) => v);
     const index = new Index({
-      address: r => Mapping.vecToRatio(Mapping.vecSimplifyBasis(r)),
+      address: r => Temp.vecToRatio(Temp.vecSimplifyBasis(r)),
       done: ($0, $1, i) => i === 1
-    }).from(Mapping.simplifyBasis(cands.filterRows(r => {
+    }).from(Temp.simplifyBasis(cands.filterRows(r => {
       const fs = Common.quotient(Common.zipWith(m.map(c => Common.dot(r, c)), oct, (a, b) => a / b));
       return fs.length === 1 && fs[0] === Math.floor(fs[0])
     })));
@@ -1534,14 +1609,16 @@ class Mapping {
   }
 
   // Faster for large scales, but needs pruning
-  enumerateChordalCommasApprox (mp) {
+  // TODO search half space only
+  enumerateChordalCommasApprox (mp = this.mapping) {
+    if (mp == null) return null;
     const
       ts = this.genTargets(),
       [, [ps]] = Matrix.partition(ts, [1, ts.dims[0] - 1], [ts.dims[1]]),
       epsilon = Number.EPSILON ** (1/3),
       // Min volume enclosing ellipsoid
       range = ps.ipsolver(epsilon),
-      commasRaw = Mapping.basisToCommas(Mapping.multisetsToMatrix(mp).tsp()).tsp(),
+      commasRaw = Temp.basisToCommas(Temp.multisetsToMatrix(mp).tsp()).tsp(),
       [, [commas]] = Matrix.partition(commasRaw, [1, commasRaw.dims[0] - 1], [commasRaw.dims[1]]),
       R = [...commas.tsp().mult(range).mult(commas).cholesky().tsp()],
       // Fincke-Pohst search
@@ -1562,10 +1639,10 @@ class Mapping {
       }
     gen(commas.dims[1] - 1, 9);
     const index = new Index({
-      address: r => Mapping.vecToRatio(Mapping.vecSimplifyBasis(r)),
+      address: r => Temp.vecToRatio(Temp.vecSimplifyBasis(r)),
       done: ($0, $1, i) => i === 1
-    }).from(Mapping.simplifyBasis(new Matrix(res.map(ar => [0].concat(ar)))));
-    return index.keys().filter(([a, b]) => 3n * b > 2n * a).map(k => index.getPath(...k))
+    }).from(Temp.simplifyBasis(new Matrix(res.map(ar => [0].concat(ar)))));
+    return index.keys().filter(([n, d]) => n * n < d * d * 2n).map(k => index.getPath(...k))
   }
 
 }
@@ -1617,4 +1694,4 @@ class HarmonicIntervalSet {
 
 
 
-export { Scale, StepInterval, IntervalStore, ScaleStore, Constraints, Mapping, HarmonicIntervalSet }
+export { Scale, StepInterval, IntervalStore, ScaleStore, Constraints, Temp, HarmonicIntervalSet }
